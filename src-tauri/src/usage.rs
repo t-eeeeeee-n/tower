@@ -3,11 +3,14 @@
 //! Claude Code はステータスラインのコマンドに渡す JSON の `rate_limits` に載せる
 //! （https://code.claude.com/docs/en/statusline.md 。Pro・Max などの契約で、最初の応答のあとにだけ入る）。
 //! Tower のセッションのステータスラインから受信口に送らせ、最後に見た値をファイルに残す。
-//! Codex は会話の記録（`sessions/…/rollout-*.jsonl`）の token_count に `rate_limits` を書くので、新しい記録から読む。
+//! Codex は app-server の `account/rateLimits/read` で今の値を聞く。聞けないとき（Codex が npm で入っていないなど）は、
+//! 会話の記録（`sessions/…/rollout-*.jsonl`）の token_count に書かれた `rate_limits` を新しい記録から読む。
+//! 記録だけに頼れないのは、`codex exec --ephemeral` のように記録を残さない使い方では、使っても値が増えないため。
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,15 +36,135 @@ pub struct Usage {
 }
 
 static CLAUDE_FILE: OnceLock<PathBuf> = OnceLock::new();
+static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
-pub fn init(app_dir: &Path) {
+pub fn init(app_dir: &Path, app: tauri::AppHandle) {
     let _ = CLAUDE_FILE.set(app_dir.join("usage-claude.json"));
+    let _ = APP.set(app);
 }
 
 pub fn read() -> Usage {
     let claude = CLAUDE_FILE.get().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok());
-    let codex = crate::hooks::home_dir("CODEX_HOME", ".codex").and_then(|h| codex_limits(&h.join("sessions")));
+    let codex = codex_live().or_else(|| crate::hooks::home_dir("CODEX_HOME", ".codex").and_then(|h| codex_limits(&h.join("sessions"))));
     Usage { claude, codex }
+}
+
+const CODEX_ASK_EVERY: Duration = Duration::from_secs(180);
+const CODEX_ASK_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Live {
+    limits: Option<Limits>,
+    asked: Option<Instant>,
+    asking: bool,
+}
+
+static CODEX_LIVE: Mutex<Live> = Mutex::new(Live { limits: None, asked: None, asking: false });
+
+/// 最後に app-server から聞いた値を返し、間が空いていれば裏で聞き直す。値が変わったら usage-changed を送る
+fn codex_live() -> Option<Limits> {
+    let mut live = CODEX_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let due = live.asked.is_none_or(|t| t.elapsed() >= CODEX_ASK_EVERY);
+    if due && !live.asking {
+        live.asked = Some(Instant::now());
+        if let Some(exe) = codex_exe() {
+            live.asking = true;
+            std::thread::spawn(move || {
+                let got = ask_codex(&exe);
+                let mut live = CODEX_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                live.asking = false;
+                if got.is_some() && got != live.limits {
+                    live.limits = got;
+                    drop(live);
+                    if let Some(app) = APP.get() {
+                        let _ = tauri::Emitter::emit(app, "usage-changed", ());
+                    }
+                }
+            });
+        }
+    }
+    live.limits.clone()
+}
+
+/// npm の `codex` は .cmd から node を経て本体を起動する。.cmd を止めても本体が残るので、本体を直接起動する
+fn codex_exe() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(Path::new(&appdata).join("npm"));
+    }
+    let native = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let (package, triple) = if cfg!(target_arch = "aarch64") { ("codex-win32-arm64", "aarch64-pc-windows-msvc") } else { ("codex-win32-x64", "x86_64-pc-windows-msvc") };
+    dirs.iter().find_map(|d| {
+        let direct = d.join(native);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let bundled = d.join("node_modules/@openai/codex/node_modules/@openai").join(package).join("vendor").join(triple).join("bin").join(native);
+        bundled.is_file().then_some(bundled)
+    })
+}
+
+/// app-server は標準入力が閉じると終わる。返事が来ないときは CODEX_ASK_TIMEOUT で止める
+fn ask_codex(exe: &Path) -> Option<Limits> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: GUI アプリから呼ぶとコンソールウィンドウが一瞬開くのを防ぐ
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let requests = [
+        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"tower","version":"0"}}}"#,
+        r#"{"method":"initialized"}"#,
+        r#"{"id":2,"method":"account/rateLimits/read"}"#,
+    ];
+    if requests.iter().any(|r| writeln!(stdin, "{r}").is_err()) || stdin.flush().is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let found = BufReader::new(stdout).lines().map_while(Result::ok).find_map(|l| {
+            let v: Value = serde_json::from_str(&l).ok()?;
+            (v.get("id").and_then(Value::as_i64) == Some(2)).then_some(v)
+        });
+        let _ = tx.send(found);
+    });
+    let reply = rx.recv_timeout(CODEX_ASK_TIMEOUT).ok().flatten();
+    drop(stdin);
+    if reply.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    app_server_limits(&reply?)
+}
+
+fn app_server_limits(reply: &Value) -> Option<Limits> {
+    let rl = reply.pointer("/result/rateLimits").filter(|r| r.is_object())?;
+    let mut limits = Limits::default();
+    for key in ["primary", "secondary"] {
+        let Some(w) = rl.get(key).filter(|w| w.is_object()) else { continue };
+        let used = w.get("usedPercent").and_then(Value::as_f64);
+        let resets_at = w.get("resetsAt").and_then(epoch);
+        let (Some(used), Some(resets_at)) = (used, resets_at) else { continue };
+        put_window(&mut limits, w.get("windowDurationMins").and_then(Value::as_u64), Window { used, resets_at });
+    }
+    (limits.five_hour.is_some() || limits.week.is_some()).then_some(limits)
+}
+
+/// 枠の長さ（分）で見分ける。5 時間（300 分）と 1 週間（10080 分）
+fn put_window(limits: &mut Limits, minutes: Option<u64>, window: Window) {
+    match minutes {
+        Some(m) if m <= 24 * 60 => limits.five_hour = Some(window),
+        Some(_) => limits.week = Some(window),
+        None => {}
+    }
 }
 
 /// ステータスラインの入力から使用率を取り出して残す。入力のほかの項目（作業フォルダやモデルなど）は捨てる。
@@ -105,12 +228,7 @@ fn codex_line_limits(line: &str) -> Option<Limits> {
     for key in ["primary", "secondary"] {
         let Some(w) = rl.get(key).filter(|w| w.is_object()) else { continue };
         let window = Window { used: w.get("used_percent")?.as_f64()?, resets_at: epoch(w.get("resets_at")?)? };
-        // 枠の長さ（分）で見分ける。5 時間（300 分）と 1 週間（10080 分）
-        match w.get("window_minutes").and_then(Value::as_u64) {
-            Some(m) if m <= 24 * 60 => limits.five_hour = Some(window),
-            Some(_) => limits.week = Some(window),
-            None => {}
-        }
+        put_window(&mut limits, w.get("window_minutes").and_then(Value::as_u64), window);
     }
     (limits.five_hour.is_some() || limits.week.is_some()).then_some(limits)
 }
@@ -129,6 +247,17 @@ mod tests {
         let only = claude_limits(r#"{"rate_limits":{"seven_day":{"used_percentage":3,"resets_at":1}}}"#).unwrap();
         assert!(only.five_hour.is_none() && only.week.is_some());
         assert!(claude_limits(r#"{"model":{}}"#).is_none());
+    }
+
+    #[test]
+    fn codex_rate_limits_from_app_server() {
+        let reply: Value = serde_json::from_str(r#"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":58,"windowDurationMins":300,"resetsAt":1796032801},"secondary":{"usedPercent":9,"windowDurationMins":10080,"resetsAt":1796619601},"planType":"team"}}}"#).unwrap();
+        let l = app_server_limits(&reply).unwrap();
+        assert_eq!(l.five_hour, Some(Window { used: 58.0, resets_at: 1796032801 }));
+        assert_eq!(l.week, Some(Window { used: 9.0, resets_at: 1796619601 }));
+        // ChatGPT でログインしていないと枠が無い
+        assert!(app_server_limits(&serde_json::from_str(r#"{"id":2,"result":{"rateLimits":{"primary":null,"secondary":null}}}"#).unwrap()).is_none());
+        assert!(app_server_limits(&serde_json::from_str(r#"{"id":2,"error":{"message":"not logged in"}}"#).unwrap()).is_none());
     }
 
     #[test]

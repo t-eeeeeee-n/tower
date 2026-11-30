@@ -3309,7 +3309,7 @@ listen<{ id: string; bytes: number }[]>("session-usage", ({ payload }) => {
 setInterval(render, 20_000);
 
 // エージェントごとの使用制限（5 時間の枠と 1 週間の枠）。Claude Code は Tower のセッションのステータスラインから、
-// Codex は会話の記録から、最後に見た値を出す
+// Codex は app-server に聞いた値（聞けなければ会話の記録）から、最後に見た値を出す
 interface LimitWindow {
   used: number;
   resets_at: number;
@@ -3325,7 +3325,7 @@ const LIMITS_POLL_MS = 60_000;
 const WEEKDAYS = "日月火水木金土";
 const LIMIT_AGENTS = [
   ["claude", "Claude", "Tower で開いた Claude Code が最初に返事をすると届きます"],
-  ["codex", "Codex", "Codex を使うと、会話の記録から読みます"],
+  ["codex", "Codex", "Codex に ChatGPT でログインしていると、Codex から聞いて出します"],
 ] as const;
 
 async function loadLimits() {

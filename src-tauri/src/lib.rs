@@ -461,7 +461,7 @@ pub fn run() {
             update::remove_old_binaries();
             let dir = app.path().app_data_dir()?;
             log_panics(dir.clone());
-            usage::init(&dir);
+            usage::init(&dir, app.handle().clone());
             store::init(app.config().identifier.ends_with(".dev"));
             hooks::init_log(&dir);
             let settings_path = dir.join("hooks-settings.json");
