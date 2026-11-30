@@ -1,6 +1,6 @@
 [package]
 name = "tower-app"
-version = "0.19.3"
+version = "0.19.4"
 description = "Coding agent sessions dashboard"
 edition = "2021"
 
