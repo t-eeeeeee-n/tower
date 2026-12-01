@@ -58,7 +58,7 @@ interface Turn {
 
 const newTurn = (start: string | null): Turn => ({ labeled: false, start, end: start, files: new Map() });
 
-const AGENT_NAME: Record<string, string> = { claude: "Claude Code", codex: "Codex" };
+const AGENT_NAME: Record<string, string> = { claude: "Claude Code", codex: "Codex", copilot: "Copilot CLI" };
 
 function fmtDuration(ms: number) {
   const sec = Math.max(0, Math.floor(ms / 1000));
@@ -89,6 +89,16 @@ const STEP_KIND: Record<string, string> = {
   TodoWrite: "予定",
   Skill: "スキル",
   AskUserQuestion: "質問",
+  // Copilot CLI
+  view: "読む",
+  create: "作成",
+  edit: "変更",
+  grep: "探す",
+  glob: "探す",
+  powershell: "実行",
+  bash: "実行",
+  web_fetch: "Web",
+  task: "調査",
 };
 const stepKind = (tool: string | null) => STEP_KIND[tool ?? ""] ?? (tool ?? "").replace(/^mcp__[^_]+__/, "");
 
@@ -178,7 +188,7 @@ const MODES: [string, string][] = [
 ];
 
 // 会話の記録の場所を SessionStart の hook で受け取れるエージェント
-export const TRANSCRIPT_AGENTS = ["claude", "codex"];
+export const TRANSCRIPT_AGENTS = ["claude", "codex", "copilot"];
 const POLL_MS = 1500;
 const ESCAPE_TWICE_MS = 800;
 
@@ -1158,6 +1168,8 @@ export function createTranscriptView(o: TranscriptViewOptions) {
       path = chunk.path;
       offset = chunk.offset;
       tip = chunk.tip;
+      // Codex と Copilot CLI は、起動したときではなく最初の指示を受けたときに SessionStart を送る
+      if (!chunk.path && agentKind !== "claude") return note("まだ会話がありません", "ok", "最初の指示を送ると表示します");
       if (!chunk.path) return note("エージェントの起動を待っています", "run", "SessionStart の hook が届くと表示します");
       if (!chunk.entries.length && !body.childElementCount) return note("まだ会話がありません", "ok", "下の欄から指示を送れます");
       if (!chunk.entries.length) return;

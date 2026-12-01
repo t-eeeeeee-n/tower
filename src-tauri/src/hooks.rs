@@ -36,7 +36,8 @@ pub struct Endpoint {
 
 /// bash で受信口に POST するコマンド。
 /// hook の入力（コマンドやファイル内容を含む）は送らない。例外は入力待ちのメッセージ表示に使う notification と、
-/// 会話の記録ファイルの場所を知るための Claude Code と Codex の SessionStart（中身は ID・パス・起動の種類・モデルなど）。
+/// 会話の記録ファイルの場所を知るための Claude Code・Codex・Copilot CLI の SessionStart（中身は ID・パス・起動の種類・モデルなど。
+/// Copilot CLI は最初の指示も入る）。
 /// Tower が落ちていてもエージェントの動作は止めない（--max-time と || true）。
 fn post_bash(event: &str, with_body: bool) -> String {
     let (drain, body) = if with_body { ("", "--data-binary @-") } else { ("cat >/dev/null; ", "-d ''") };
@@ -197,7 +198,7 @@ pub fn copilot_hooks() -> Value {
     ];
     let mut hooks = serde_json::Map::new();
     for (name, slug) in EVENTS {
-        let with_body = *slug == "notification";
+        let with_body = matches!(*slug, "notification" | "session_start");
         hooks.insert(
             (*name).to_string(),
             json!([{

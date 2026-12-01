@@ -1,5 +1,6 @@
 //! エージェントの会話の記録（Claude Code は ~/.claude/projects/<dir>/<session>.jsonl、Codex は
-//! ~/.codex/sessions/…/rollout-*.jsonl）を読んで、画面に出す形に縮める。
+//! ~/.codex/sessions/…/rollout-*.jsonl、Copilot CLI は ~/.copilot/session-state/<session>/events.jsonl）を読んで、
+//! 画面に出す形に縮める。
 //! 記録の形式は公開された仕様ではないので、知らない種類の行は読み飛ばし、読めない行があっても止めない。
 
 use std::collections::HashMap;
@@ -90,8 +91,21 @@ pub struct Chunk {
 
 pub fn path_from_hook(body: &str) -> Option<PathBuf> {
     let v: Value = serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()?;
-    let path = PathBuf::from(v.get("transcript_path")?.as_str()?);
+    let path = match v.get("transcript_path").or_else(|| v.get("transcriptPath")).and_then(Value::as_str) {
+        Some(p) => PathBuf::from(p),
+        // Copilot CLI の sessionStart は記録の場所を持たず、セッション ID だけを渡す
+        // （https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference）
+        None => copilot_events(v.get("sessionId")?.as_str()?)?,
+    };
     (path.is_absolute() && path.extension().is_some_and(|e| e == "jsonl")).then_some(path)
+}
+
+/// Copilot CLI は会話を `~/.copilot/session-state/<セッションID>/events.jsonl` に残す（公開された仕様ではない）
+fn copilot_events(id: &str) -> Option<PathBuf> {
+    if !crate::history::valid_id(id) {
+        return None;
+    }
+    Some(crate::hooks::home_dir("COPILOT_HOME", ".copilot")?.join("session-state").join(id).join("events.jsonl"))
 }
 
 #[derive(Serialize, Debug)]
@@ -691,6 +705,15 @@ fn branch_to(lines: Vec<Value>, leaf: Option<&str>) -> Vec<Value> {
 }
 
 pub(crate) fn entries_of(v: &Value) -> Vec<Entry> {
+    // Copilot CLI の行の type は「user.message」のように「.」で区切る。Claude Code にも data を持つ行（progress）がある
+    if let (Some(t), Some(d)) = (v.get("type").and_then(Value::as_str).filter(|t| t.contains('.')), v.get("data")) {
+        let mut entries = copilot_entries(t, d);
+        let at = v.get("timestamp").and_then(Value::as_str);
+        for e in &mut entries {
+            e.at = at.map(String::from);
+        }
+        return entries;
+    }
     if v.get("isMeta").and_then(Value::as_bool).unwrap_or(false) {
         return typed_skill(v).into_iter().collect();
     }
@@ -835,6 +858,42 @@ fn codex_entries(p: &Value) -> Vec<Entry> {
                 None => String::new(),
             };
             vec![Entry { kind: Kind::Result, text: truncate(text.trim(), MAX_RESULT), tool: None, id: call_id(p), error: false, images: Vec::new(), at: None, outcome: None, change: None, todo: None, uuid: None }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Copilot CLI の記録の行（type と data の組）。ツールの開始（tool.execution_start）は呼び出しと同じ内容なので読まず、
+/// 呼び出しは assistant.message の toolRequests から、結果は tool.execution_complete から作る
+fn copilot_entries(t: &str, d: &Value) -> Vec<Entry> {
+    let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("");
+    let call_id = |v: &Value| v.get("toolCallId").and_then(Value::as_str).map(String::from);
+    match t {
+        "user.message" => user_text(text("content")).into_iter().collect(),
+        "assistant.message" => {
+            let reply = text("content").trim();
+            let mut out: Vec<Entry> = Vec::new();
+            if !reply.is_empty() {
+                out.push(entry(Kind::Assistant, truncate(reply, MAX_TEXT)));
+            }
+            for call in d.get("toolRequests").and_then(Value::as_array).into_iter().flatten() {
+                let name = call.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let input = call.get("arguments").unwrap_or(&Value::Null);
+                out.push(Entry { tool: Some(name), id: call_id(call), ..entry(Kind::Tool, tool_summary(input)) });
+            }
+            out
+        }
+        "tool.execution_complete" => {
+            let raw = d.pointer("/result/content").and_then(Value::as_str).unwrap_or("");
+            // シェルの結果の末尾には「<shellId: 0 completed with exit code 0>」が付く
+            let body: Vec<&str> = raw.lines().filter(|l| !l.starts_with("<shellId:")).collect();
+            let outcome = d.pointer("/shellExecution/exitCode").and_then(Value::as_i64).map(|code| match (code, body.len()) {
+                (0, 0) => "完了".to_string(),
+                (0, n) => format!("出力 {n} 行"),
+                (c, _) => format!("終了コード {c}"),
+            });
+            let success = d.get("success").and_then(Value::as_bool).unwrap_or(true);
+            vec![Entry { id: call_id(d), error: !success, outcome, ..entry(Kind::Result, truncate(body.join("\n").trim(), MAX_RESULT)) }]
         }
         _ => Vec::new(),
     }
@@ -1405,6 +1464,54 @@ mod tests {
         assert_eq!(custom[0].text, "tools.exec_command({cmd:\"ls\"})");
         let out = entries_of(&item(json!({"type":"function_call_output","call_id":"c1","output":"{\"output\":\"a.txt\",\"metadata\":{}}"})));
         assert_eq!((out[0].kind == Kind::Result, out[0].text.as_str(), out[0].id.as_deref()), (true, "a.txt", Some("c1")));
+    }
+
+    // Copilot CLI 1.0.98 の ~/.copilot/session-state/<ID>/events.jsonl で見た形
+    #[test]
+    fn copilot_lines() {
+        let ev = |t: &str, d: Value| json!({"type": t, "data": d, "id": "e1", "timestamp": "2026-12-01T06:38:26.375Z", "parentId": null});
+        let user = entries_of(&ev("user.message", json!({"content": "直して", "transformedContent": "<current_datetime>…</current_datetime>\n\n直して"})));
+        assert_eq!((user[0].kind == Kind::User, user[0].text.as_str(), user[0].at.as_deref()), (true, "直して", Some("2026-12-01T06:38:26.375Z")));
+
+        let calls = entries_of(&ev(
+            "assistant.message",
+            json!({"content": "", "toolRequests": [
+                {"toolCallId": "c1", "name": "view", "arguments": {"path": "C:\\p\\hello.txt"}, "type": "function"},
+                {"toolCallId": "c2", "name": "powershell", "arguments": {"command": "echo hi", "description": "Run"}, "type": "function"}
+            ]}),
+        ));
+        let got: Vec<_> = calls.iter().map(|e| (e.kind == Kind::Tool, e.tool.as_deref(), e.text.as_str(), e.id.as_deref())).collect();
+        assert_eq!(got, vec![(true, Some("view"), "C:\\p\\hello.txt", Some("c1")), (true, Some("powershell"), "echo hi", Some("c2"))]);
+        assert_eq!(kinds(ev("assistant.message", json!({"content": "done", "toolRequests": []}))), vec![(Kind::Assistant, "done".into())]);
+
+        let read = entries_of(&ev("tool.execution_complete", json!({"toolCallId": "c1", "success": true, "result": {"content": "hello\nline2\n"}})));
+        assert_eq!((read[0].kind == Kind::Result, read[0].text.as_str(), read[0].id.as_deref(), read[0].error), (true, "hello\nline2", Some("c1"), false));
+        // シェルの結果の末尾に付く印は出さない
+        let shell = entries_of(&ev(
+            "tool.execution_complete",
+            json!({"toolCallId": "c2", "success": true, "shellExecution": {"exitCode": 0}, "result": {"content": "hi\n<shellId: 0 completed with exit code 0>"}}),
+        ));
+        assert_eq!((shell[0].text.as_str(), shell[0].outcome.as_deref()), ("hi", Some("出力 1 行")));
+        let failed = entries_of(&ev(
+            "tool.execution_complete",
+            json!({"toolCallId": "c3", "success": false, "shellExecution": {"exitCode": 2}, "result": {"content": "<shellId: 1 completed with exit code 2>"}}),
+        ));
+        assert_eq!((failed[0].error, failed[0].outcome.as_deref()), (true, Some("終了コード 2")));
+
+        // ツールの開始は呼び出しの行と同じ内容で、hook やモデルの行は会話ではない
+        for t in ["tool.execution_start", "hook.start", "session.start", "assistant.turn_start", "model.response"] {
+            assert!(entries_of(&ev(t, json!({"toolCallId": "c1", "content": "x"}))).is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn copilot_hook_paths() {
+        // sessionStart は記録の場所を持たず、セッション ID だけを渡す
+        let start = path_from_hook(r#"{"sessionId":"784482ed-9ae3-4306-836d-645040a0d6ef","source":"new","cwd":"C:\\p"}"#).unwrap();
+        assert!(start.ends_with(Path::new("session-state").join("784482ed-9ae3-4306-836d-645040a0d6ef").join("events.jsonl")), "{start:?}");
+        assert!(path_from_hook(r#"{"sessionId":"..\\..\\x"}"#).is_none());
+        // agentStop などは記録の場所を camelCase で渡す
+        assert!(path_from_hook(r#"{"transcriptPath":"C:\\Users\\a\\.copilot\\session-state\\x\\events.jsonl"}"#).is_some());
     }
 
     #[test]

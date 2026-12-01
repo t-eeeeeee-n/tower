@@ -129,7 +129,7 @@ async function sendPrompt(id: string | null, text: string) {
   const agent = sessions.get(id)?.agent;
   // 起動したばかりで入力欄がまだ無いうちに書くと、シェルや起動中のエージェントに読まれて消える。
   // 状態は画面が止まっただけで指示待ちになるので、入力欄が出るまで待つ
-  if (agent === "codex" || agent === "claude") {
+  if (agent === "codex" || agent === "claude" || agent === "copilot") {
     await waitForInput(id, agent);
     await refuseDraft(id);
   }
@@ -142,11 +142,11 @@ async function sendPrompt(id: string | null, text: string) {
   }
   await invoke("write_session", { id, data: `\x1b[200~${body}\x1b[201~` });
   // 貼り付けと同じ書き込みに Enter を続けると、貼り付けの一部として扱われることがある
-  await sleep(agent === "codex" ? CODEX_PASTE_MS : 80);
+  await sleep(agent === "codex" || agent === "copilot" ? CODEX_PASTE_MS : 80);
   await invoke("write_session", { id, data: "\r" });
   // 貼り付けのすぐ後の Enter は、間を空けても改行として入れられたり、読まれずに消えたりすることがある
   // （Codex で、また起動したばかりの Claude Code で見た。起動直後は数秒続けて読まれないこともある）。入力欄に残っていたら押し直す
-  if (agent === "codex" || agent === "claude") {
+  if (agent === "codex" || agent === "claude" || agent === "copilot") {
     for (let i = 0; i < SUBMIT_RETRIES; i++) {
       await sleep(SUBMIT_CHECK_MS);
       if (sessions.get(id)?.status !== "idle" || !stillTyped(await screenText(id), agent, body)) break;
@@ -170,7 +170,7 @@ async function waitForInput(id: string, agent: string) {
   throw new Error("入力欄が出ていないので送れませんでした。ターミナルの表示で確かめてください");
 }
 
-// Codex の入力欄は「›」で始まる最後の行、Claude Code の入力欄は区切りの線のすぐ下の「❯」の行。
+// Codex の入力欄は「›」で始まる最後の行、Claude Code と Copilot CLI の入力欄は区切りの線のすぐ下の「❯」の行。
 // 確認の選択肢（「› 1. Yes, continue」）も同じ印で始まるので除く
 function inputLine(lines: string[], agent: string) {
   const rule = (t?: string) => /^\s*[─━]{3,}\s*$/.test(t ?? "");
@@ -194,7 +194,7 @@ function stillTyped(lines: string[], agent: string, body: string) {
 // 1 行目だけを見る
 async function draftIn(id: string): Promise<string> {
   const agent = sessions.get(id)?.agent;
-  if (agent !== "claude" && agent !== "codex") return "";
+  if (agent !== "claude" && agent !== "codex" && agent !== "copilot") return "";
   const spans = await invoke<Span[][]>("session_tail", { id, lines: 45 }).catch(() => [] as Span[][]);
   const texts = spans.map((l) => l.map((x) => x.t).join("").trimEnd());
   const line = inputLine(texts, agent);
