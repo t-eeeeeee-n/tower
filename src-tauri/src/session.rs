@@ -150,7 +150,8 @@ pub struct Session {
     name: Mutex<String>,
     pub cwd: String,
     pub created: u64,
-    pub agent: Agent,
+    /// 途中で別のエージェントや bash に切り替えられる（`Manager::switch_agent`）
+    agent: Arc<Mutex<Agent>>,
     pub root_pid: Option<u32>,
     state: Arc<Mutex<StatusInfo>>,
     term: Arc<Mutex<Term>>,
@@ -163,7 +164,7 @@ pub struct Session {
     answered: Arc<AtomicBool>,
     /// Claude Code の会話の記録（JSONL）。SessionStart の hook で届き、/clear や再開のたびに変わる
     transcript: Mutex<Option<PathBuf>>,
-    _job: Option<Job>,
+    job: Option<Job>,
 }
 
 impl Session {
@@ -173,9 +174,13 @@ impl Session {
             name: self.name.lock().unwrap().clone(),
             cwd: self.cwd.clone(),
             created: self.created,
-            agent: self.agent,
+            agent: self.agent(),
             state: self.state.lock().unwrap().clone(),
         }
+    }
+
+    pub fn agent(&self) -> Agent {
+        *self.agent.lock().unwrap()
     }
 }
 
@@ -296,7 +301,8 @@ impl Manager {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        if agent == Agent::Claude && crate::hooks::claude_wants_fullscreen() {
+        // 後から Claude Code に切り替えることもあるので、最初のエージェントに関わらず渡す（読むのは Claude Code だけ）
+        if crate::hooks::claude_wants_fullscreen() {
             cmd.env("CLAUDE_CODE_NO_FLICKER", "1");
         }
         // Git Bash の --login がホームに cd しないようにする
@@ -402,7 +408,9 @@ impl Manager {
         // （Codex は最初の指示を送るまで SessionStart を送らず、起動直後の確認画面にも hooks が無いため）
         let hooks_seen = Arc::new(AtomicBool::new(false));
         let answered = Arc::new(AtomicBool::new(false));
-        if agent != Agent::Shell {
+        let agent_now = Arc::new(Mutex::new(agent));
+        {
+            let agent_now = agent_now.clone();
             let hooks_seen = hooks_seen.clone();
             let answered = answered.clone();
             let term = term.clone();
@@ -412,7 +420,11 @@ impl Manager {
             std::thread::spawn(move || {
                 let mut last = String::new();
                 let mut changed_at = now_ms();
-                let guessing = || agent.infers_status() || !hooks_seen.load(Ordering::Relaxed) || answered.load(Ordering::Relaxed);
+                let guessing = || {
+                    let agent = *agent_now.lock().unwrap();
+                    agent != Agent::Shell
+                        && (agent.infers_status() || !hooks_seen.load(Ordering::Relaxed) || answered.load(Ordering::Relaxed))
+                };
                 let mut was_guessing = true;
                 loop {
                     std::thread::sleep(Duration::from_millis(700));
@@ -462,7 +474,7 @@ impl Manager {
             name: Mutex::new(name),
             cwd,
             created: now_ms(),
-            agent,
+            agent: agent_now,
             root_pid,
             state,
             term,
@@ -472,7 +484,7 @@ impl Manager {
             hooks_seen,
             answered,
             transcript: Mutex::new(None),
-            _job: job,
+            job,
         });
         let info = session.info();
         self.sessions.lock().unwrap().insert(id, session);
@@ -544,12 +556,54 @@ impl Manager {
         let status = session.state.lock().unwrap().status;
         let stops = data == "\x1b" && status == Status::Running;
         if ((confirms && status == Status::Waiting) || stops)
-            && !session.agent.infers_status()
+            && !session.agent().infers_status()
             && session.hooks_seen.load(Ordering::Relaxed)
         {
             session.answered.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// 動いているエージェントを終わらせ、同じ bash で別のエージェントを起動する（`Agent::Shell` なら bash のまま）。
+    /// エージェントの終わらせ方（/exit など）はエージェントごとに違い、作業中は受け付けないこともあるので、
+    /// bash 以外のプロセスをまとめて終了させる。bash で動かしていたコマンドも終了する
+    pub fn switch_agent<R: Runtime>(&self, app: &AppHandle<R>, id: &str, agent: Agent, extra_args: &str) -> Result<SessionInfo, String> {
+        let session = self.get(id)?;
+        if session.state.lock().unwrap().status == Status::Exited {
+            return Err("終了したセッションは切り替えられません".into());
+        }
+        match (session.root_pid, &session.job) {
+            (Some(root), Some(job)) => kill_descendants(root, job)?,
+            _ => return Err("このセッションでは切り替えられません（プロセスを管理できていません）".into()),
+        }
+        // 終わらせたエージェントが代替画面やマウスの報告を切り替えたまま残すので、bash の画面に戻す
+        {
+            let mut t = session.term.lock().unwrap();
+            t.parser.process(TERM_RESET.as_bytes());
+            t.seq += 1;
+            if let Some(sink) = &t.sink {
+                if sink.send(TERM_RESET.to_string()).is_err() {
+                    t.sink = None;
+                }
+            }
+        }
+        *session.agent.lock().unwrap() = agent;
+        session.hooks_seen.store(false, Ordering::Relaxed);
+        session.answered.store(false, Ordering::Relaxed);
+        *session.transcript.lock().unwrap() = None;
+        let next = if agent == Agent::Shell { Status::Shell } else { Status::Starting };
+        set_status(app, id, &session.state, next, None);
+        let settings = self.hooks_settings.to_string_lossy().replace('\\', "/");
+        // 終わらせたエージェントの表示が画面の途中に残り、bash のプロンプトがその間に出る。
+        // ConPTY も同じ画面を持っているので、こちらの表示だけ消すとずれる。bash（readline）の Ctrl+L で消す
+        let mut input = String::from("\x0c");
+        if let Some(line) = agent.launch_line(&settings, false, extra_args) {
+            input.push_str(&line);
+        }
+        let mut w = session.writer.lock().unwrap();
+        w.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+        w.flush().map_err(|e| e.to_string())?;
+        Ok(session.info())
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
@@ -638,6 +692,51 @@ fn set_status<R: Runtime>(app: &AppHandle<R>, id: &str, state: &Mutex<StatusInfo
         s.clone()
     };
     let _ = app.emit("session-status", StatusEvent { id: id.to_string(), state: info });
+}
+
+/// 代替画面・アプリケーションカーソルキー・マウスの報告を戻し、カーソルを出して色を戻す。
+/// 括弧付き貼り付けは bash もプロンプトのたびに入れるので触らない（終わらせた後に bash のプロンプトが先に出ると、ここで切ってしまう）
+const TERM_RESET: &str = "\x1b[?1049l\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m";
+
+/// セッションの bash より下のプロセスを終了させ、いなくなるまで待つ。bash は残す。
+/// msys の bash が起動したプロセスは、間の fork のプロセスがすぐ終わるので Windows の親をたどれない。
+/// そのため Job に入っているプロセスのうち、bash 以外をすべて終わらせる。
+/// Git for Windows の `bin\bash.exe` は `usr\bin\bash.exe` を子として起動するだけのラッパーなので、その子も残す。
+/// 再開の起動コマンドは `claude --continue || claude` の形なので、終了コード 0 で終わらせて || の後ろを起動させない。
+/// 後から現れたプロセスは終わらせない（bash がプロンプトを出すときの fork や git を潰してしまう）
+fn kill_descendants(root: u32, job: &Job) -> Result<(), String> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet));
+    let root_pid = Pid::from_u32(root);
+    let is_wrapper = sys
+        .process(root_pid)
+        .and_then(|p| p.exe())
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("usr").join("bin").join("bash.exe")))
+        .is_some_and(|real| real.is_file());
+    let mut keep = vec![root];
+    if is_wrapper {
+        let shell = sys
+            .processes()
+            .iter()
+            .find(|(_, p)| p.parent() == Some(root_pid) && p.name().eq_ignore_ascii_case("bash.exe"))
+            .ok_or("bash が見つかりません")?;
+        keep.push(shell.0.as_u32());
+    }
+    let targets: Vec<u32> = job.pids().into_iter().filter(|p| !keep.contains(p)).collect();
+    targets.iter().for_each(|&p| crate::job::terminate(p, 0));
+    // 終わる前に起動のコマンドを書くと、終わりかけのエージェントが読んでしまう
+    let deadline = now_ms() + 5000;
+    loop {
+        let alive = job.pids();
+        if !targets.iter().any(|p| alive.contains(p)) {
+            return Ok(());
+        }
+        if now_ms() > deadline {
+            return Err("エージェントを終了できませんでした".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

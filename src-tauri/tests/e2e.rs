@@ -130,6 +130,20 @@ fn session_end_to_end() {
     );
     manager.kill(&bg).unwrap();
 
+    // エージェントの切り替え：前で動いているものだけを終わらせ、同じ bash は残る。
+    // 再開の起動コマンド（`claude --continue || claude`）と同じ形で、|| の後ろを起動させない。
+    // エージェントと同じく msys でない Windows のコマンド（ping）で試す（後ろが起動すると、次の echo が動かない）
+    manager.write(&id, "ping -n 300 127.0.0.1 > /dev/null || sleep 301\r").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let switched = manager.switch_agent(&handle, &id, Agent::Shell, "").unwrap();
+    assert_eq!(switched.agent, Agent::Shell);
+    manager.write(&id, "echo 切り替え後-$DASH_SESSION_ID\r").unwrap();
+    assert!(
+        wait_until(15000, || received.lock().unwrap().contains(&format!("切り替え後-{id}"))),
+        "切り替えたあとの bash が動かない（|| の後ろが起動した）: {:?}",
+        received.lock().unwrap()
+    );
+
     // 閉じる
     manager.kill(&id).unwrap();
     assert!(manager.get(&id).is_err());

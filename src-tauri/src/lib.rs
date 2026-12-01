@@ -77,6 +77,11 @@ fn create_session(
 }
 
 #[tauri::command(async)]
+fn switch_agent(app: AppHandle, state: State<'_, App>, id: String, agent: Agent, args: Option<String>) -> Result<SessionInfo, String> {
+    state.manager.switch_agent(&app, &id, agent, args.as_deref().unwrap_or(""))
+}
+
+#[tauri::command(async)]
 fn past_conversations(cwd: String) -> Vec<history::Past> {
     history::list(&cwd, hooks::home_dir("CLAUDE_CONFIG_DIR", ".claude").as_deref(), hooks::home_dir("CODEX_HOME", ".codex").as_deref())
 }
@@ -520,6 +525,7 @@ pub fn run() {
             create_session,
             create_worktree,
             installed_agents,
+            switch_agent,
             list_dir,
             read_file,
             git_changes,
