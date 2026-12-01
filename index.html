@@ -378,6 +378,17 @@
       </div>
     </dialog>
 
+    <dialog id="confirm-dialog" class="dialog confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+      <form method="dialog">
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-text" class="confirm-text"></p>
+        <div class="dialog-actions">
+          <button type="submit" value="cancel" class="text-btn">キャンセル</button>
+          <button type="submit" value="ok" id="confirm-ok" class="primary-btn danger"></button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="wt-dialog" class="dialog wt-dialog">
       <h2>worktree の片付け</h2>
       <p id="wt-text" class="wt-text"></p>

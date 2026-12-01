@@ -2,7 +2,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open, ask } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -1159,12 +1159,11 @@ async function switchAgent(id: string, agent: Agent) {
   const s = sessions.get(id);
   if (!s) return;
   const from = s.status === "shell" ? "bash で動いているコマンド" : `${AGENT_LABEL[s.agent]}（子プロセスを含む）`;
-  const ok = await ask(`${from}を終了して、${PICKER_LABEL[agent]} に切り替えますか？\n今の会話は引き継ぎません。`, {
-    title: "エージェントの切り替え",
-    kind: "warning",
-    okLabel: "切り替える",
-    cancelLabel: "キャンセル",
-  });
+  const ok = await confirmDialog(
+    "エージェントの切り替え",
+    `${from}を終了して、${PICKER_LABEL[agent]} に切り替えますか？\n今の会話は引き継ぎません。`,
+    "切り替える",
+  );
   if (!ok) return;
   let info: SessionInfo;
   try {
@@ -1242,12 +1241,11 @@ async function closeSession(id: string) {
   const s = sessions.get(id);
   if (!s) return;
   if (s.status !== "exited") {
-    const ok = await ask(`「${s.name}」を閉じますか？\n実行中のエージェントと子プロセスも終了します。`, {
-      title: "セッションを閉じる",
-      kind: "warning",
-      okLabel: "閉じる",
-      cancelLabel: "キャンセル",
-    });
+    const ok = await confirmDialog(
+      "セッションを閉じる",
+      `「${s.name}」を閉じますか？\n実行中のエージェントと子プロセスも終了します。`,
+      "閉じる",
+    );
     if (!ok) return;
   }
   await invoke("kill_session", { id }).catch(showError);
@@ -2472,6 +2470,24 @@ async function offerWorktreeCleanup(name: string, root: string) {
   $("wt-remove-only").onclick = () => run(() => invoke("remove_worktree", { cwd: root, deleteBranch: false }));
 }
 $("wt-keep").onclick = () => wtDialog.close();
+
+// ---------- 確認ダイアログ ----------
+
+const confirmBox = $<HTMLDialogElement>("confirm-dialog");
+
+/** 実行するボタンが選ばれたら true。Esc・キャンセル・すでに開いているときは false */
+function confirmDialog(title: string, message: string, okLabel: string): Promise<boolean> {
+  if (confirmBox.open) return Promise.resolve(false);
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = message;
+  $("confirm-ok").textContent = okLabel;
+  confirmBox.returnValue = "";
+  confirmBox.showModal();
+  $("confirm-ok").focus();
+  return new Promise((resolve) => {
+    confirmBox.addEventListener("close", () => resolve(confirmBox.returnValue === "ok"), { once: true });
+  });
+}
 
 // ---------- 新規セッションダイアログ ----------
 

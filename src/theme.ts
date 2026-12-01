@@ -138,6 +138,7 @@ export function uiTokens(p: Palette): Record<string, string> {
     "--st-exited": at(0.35),
     "--danger": red,
     "--on-running": onColour(cyan),
+    "--on-danger": onColour(red),
     "--on-waiting": onColour(yellow),
     "--hl-text": p.fg,
     "--hl-comment": at(0.45),

@@ -22,6 +22,7 @@
   --ag-antigravity: #6ea8fe;
   --danger: #e57373;
   --on-running: #08222a;
+  --on-danger: #2a0d0d;
   --on-waiting: #2a1d05;
   --term-dim: #c9d1dd;
 
@@ -885,6 +886,7 @@ pre.lg-result.lg-error { color: var(--danger); }
   font-weight: 600;
 }
 .primary-btn:hover { filter: brightness(1.07); }
+.primary-btn.danger { background: var(--danger); color: var(--on-danger); }
 
 /* ダイアログ */
 .dialog {
@@ -1102,6 +1104,8 @@ textarea:focus { border-color: var(--st-running); outline: none; }
 .branch-tag[hidden] { display: none; }
 .s-name .s-branch { margin-left: 6px; font-weight: 400; }
 .c-branch { max-width: 14em; }
+.confirm-dialog { width: min(440px, 100vw - 32px); }
+.confirm-text { margin: 0 0 20px; white-space: pre-line; overflow-wrap: anywhere; line-height: 1.6; }
 .wt-dialog { width: min(520px, 100vw - 32px); }
 .keys-dialog { width: min(560px, 100vw - 32px); max-height: 90vh; }
 .keys-list { overflow: auto; max-height: calc(90vh - 130px); margin-bottom: 14px; }
