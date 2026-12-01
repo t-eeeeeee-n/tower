@@ -165,7 +165,9 @@ fn merge_codex_profile(existing: Option<&str>, block: &str) -> Option<String> {
             continue;
         }
         if t.starts_with('[') {
-            section = Some(t.starts_with("[[hooks.") || t.starts_with("[hooks"));
+            // Tower が書くのは配列のテーブルだけ。`[hooks.state…]` は Codex が hook の承認を書くところで、
+            // 消すと起動のたびに承認をやり直させ、承認が済むまで SessionStart が届かない
+            section = Some(t.starts_with("[[hooks."));
         }
         match section {
             None if !t.is_empty() && !t.starts_with('#') => {
@@ -421,7 +423,8 @@ mod tests {
     #[test]
     fn codex_profile_keeps_codex_additions() {
         let block = codex_profile();
-        let trust = "[projects.'c:\\repo']\ntrust_level = \"trusted\"\n";
+        // フォルダの信頼と、hook の承認（Codex 0.172 で確認した形）
+        let trust = "[projects.'c:\\repo']\ntrust_level = \"trusted\"\n\n[hooks.state]\n\n[hooks.state.'C:\\Users\\me\\.codex\\tower.config.toml:stop:0:0']\ntrusted_hash = \"sha256:00\"\n";
         // 新規作成
         assert_eq!(merge_codex_profile(None, &block).unwrap(), block);
 
@@ -429,7 +432,7 @@ mod tests {
         let end = format!("{CODEX_END}\n");
         let by_codex = format!("model = \"x\"\n{}{trust}{end}", block.replace(&end, ""));
         let merged = merge_codex_profile(Some(&by_codex), &block).unwrap();
-        // フォルダの信頼とトップレベルの設定は残る
+        // フォルダの信頼・hook の承認・トップレベルの設定は残る
         assert_eq!(merged, format!("model = \"x\"\n{block}{trust}"));
         // 一度整えた後は、同じ内容なら書き換えない
         assert_eq!(merge_codex_profile(Some(&merged), &block), None);
