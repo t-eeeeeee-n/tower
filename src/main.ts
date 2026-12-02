@@ -1103,6 +1103,7 @@ document.body.append(agentMenu);
 
 function closeAgentMenu() {
   agentMenu.hidden = true;
+  $("head-agent").setAttribute("aria-expanded", "false");
 }
 
 function openAgentMenu(id: string, anchor: HTMLElement) {
@@ -1129,6 +1130,7 @@ function openAgentMenu(id: string, anchor: HTMLElement) {
     }),
   );
   agentMenu.hidden = false;
+  anchor.setAttribute("aria-expanded", "true");
   const r = anchor.getBoundingClientRect();
   agentMenu.style.left = `${Math.max(6, Math.min(r.left, innerWidth - agentMenu.offsetWidth - 6))}px`;
   agentMenu.style.top = `${r.bottom + 4}px`;
@@ -1609,6 +1611,7 @@ function render() {
     $("head-name").textContent = active.name;
     $("head-agent").textContent = AGENT_LABEL[active.agent];
     $("head-agent").dataset.agent = active.agent;
+    ($("head-agent") as HTMLButtonElement).disabled = active.status === "exited";
     fillBranch($("head-branch"), heads.get(active.id), "full");
     applyMark($("head-mark"), $("head-mark"), active.cwd);
     $("head-cwd").textContent = active.cwd;

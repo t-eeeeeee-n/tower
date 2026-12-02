@@ -431,7 +431,12 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .f-menu-item { display: flex; align-items: baseline; gap: 12px; width: 100%; padding: 5px 10px; border: 0; border-radius: 4px; background: transparent; color: var(--text); font-size: 12.5px; text-align: left; }
 .f-menu-item:hover, .f-menu-item:focus-visible { background: var(--raise); outline: none; }
 .f-menu-hint { margin-left: auto; color: var(--faint); font-size: 11px; }
-.agent-switch { font-family: inherit; line-height: inherit; background: transparent; cursor: pointer; }
+.agent-switch { display: inline-flex; align-items: center; gap: 5px; font-family: inherit; line-height: inherit; background: transparent; cursor: pointer; }
+.agent-switch::after { content: ""; width: 4px; height: 4px; margin: 0 1px 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); opacity: 0.75; }
+.agent-switch[aria-expanded="true"]::after { margin: 2px 1px 0; transform: rotate(-135deg); }
+.agent-switch:disabled { cursor: default; }
+.agent-switch:disabled::after { display: none; }
+.agent-switch:disabled:hover { background: transparent; }
 .agent-switch:hover, .agent-switch:focus-visible { background: var(--raise); outline: none; }
 .f-menu-item[aria-disabled="true"] { color: var(--faint); cursor: default; }
 .f-menu-sep { height: 1px; margin: 4px 6px; background: var(--line); }
