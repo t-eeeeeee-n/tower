@@ -705,6 +705,14 @@ fn branch_to(lines: Vec<Value>, leaf: Option<&str>) -> Vec<Value> {
 }
 
 pub(crate) fn entries_of(v: &Value) -> Vec<Entry> {
+    if v.get("step_index").is_some() {
+        let mut entries = antigravity_entries(v);
+        let at = v.get("created_at").and_then(Value::as_str);
+        for e in &mut entries {
+            e.at = at.map(String::from);
+        }
+        return entries;
+    }
     // Copilot CLI の行の type は「user.message」のように「.」で区切る。Claude Code にも data を持つ行（progress）がある
     if let (Some(t), Some(d)) = (v.get("type").and_then(Value::as_str).filter(|t| t.contains('.')), v.get("data")) {
         let mut entries = copilot_entries(t, d);
@@ -899,6 +907,55 @@ fn copilot_entries(t: &str, d: &Value) -> Vec<Entry> {
     }
 }
 
+/// Antigravity CLI の記録の行（1 行が 1 ステップ）。ツールの呼び出しにも結果にも ID が無く、
+/// 結果は呼び出しの次のステップから呼んだ順に入るので、結果のステップ番号を ID にして結び付ける
+fn antigravity_entries(v: &Value) -> Vec<Entry> {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    let step = v.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+    match text("type") {
+        "USER_INPUT" => {
+            let content = text("content");
+            let request = between(content, "<USER_REQUEST>", "</USER_REQUEST>").unwrap_or(content);
+            user_text(request.trim()).into_iter().collect()
+        }
+        "PLANNER_RESPONSE" => {
+            let reply = text("content").trim();
+            let mut out: Vec<Entry> = Vec::new();
+            if !reply.is_empty() {
+                out.push(entry(Kind::Assistant, truncate(reply, MAX_TEXT)));
+            }
+            for (i, call) in v.get("tool_calls").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                let name = call.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                // 1.5.0 までは引数の値を JSON の文字列にして入れていた（"\"echo hi\""）
+                let args: serde_json::Map<String, Value> = call
+                    .get("args")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, a)| match a.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+                        Some(inner @ Value::String(_)) => (k.clone(), inner),
+                        _ => (k.clone(), a.clone()),
+                    })
+                    .collect();
+                let id = format!("agy-{}", step + 1 + i as u64);
+                out.push(Entry { tool: Some(name), id: Some(id), ..entry(Kind::Tool, tool_summary(&Value::Object(args))) });
+            }
+            out
+        }
+        "GENERIC" => {
+            let failed = text("status") == "ERROR";
+            let body = if failed && !text("error").is_empty() {
+                text("error").to_string()
+            } else {
+                // 結果の前に「Created At: …」「Completed At: …」の行が付く
+                text("content").lines().filter(|l| !l.starts_with("Created At:") && !l.starts_with("Completed At:")).collect::<Vec<_>>().join("\n")
+            };
+            vec![Entry { id: Some(format!("agy-{step}")), error: failed, ..entry(Kind::Result, truncate(body.trim(), MAX_RESULT)) }]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// 「/名前」で打ったスキルは、記録ではほかのスラッシュコマンドと同じ形で残り、続けて Claude Code がスキルの中身を
 /// 「Base directory for this skill: <フォルダ>」で始まる isMeta の行として差し込む。この行で、前のコマンドがスキルだと分かる。
 /// エージェントが Skill ツールで呼んだときも同じ行が入るが、sourceToolUseID が付き、ツールの行で分かるので出さない
@@ -1055,7 +1112,10 @@ fn tool_summary(input: &Value) -> String {
     if let Some(q) = input.pointer("/questions/0/question").and_then(Value::as_str) {
         return truncate(q.trim(), MAX_TOOL_INPUT);
     }
-    const KEYS: &[&str] = &["command", "cmd", "file_path", "path", "pattern", "url", "query", "description", "prompt", "skill"];
+    // 大文字で始まるものは Antigravity CLI の引数
+    const KEYS: &[&str] = &[
+        "command", "cmd", "file_path", "path", "pattern", "url", "query", "description", "prompt", "skill", "CommandLine", "Path", "AbsolutePath", "TargetFile", "Query", "Url",
+    ];
     let text = KEYS
         .iter()
         .find_map(|k| match input.get(*k)? {
@@ -1512,6 +1572,32 @@ mod tests {
         assert!(path_from_hook(r#"{"sessionId":"..\\..\\x"}"#).is_none());
         // agentStop などは記録の場所を camelCase で渡す
         assert!(path_from_hook(r#"{"transcriptPath":"C:\\Users\\a\\.copilot\\session-state\\x\\events.jsonl"}"#).is_some());
+    }
+
+    // Antigravity CLI 1.5.1 の ~/.gemini/antigravity-cli/brain/<ID>/.system_generated/logs/transcript_full.jsonl で見た形
+    #[test]
+    fn antigravity_lines() {
+        let user = entries_of(&json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T08:20:03Z",
+            "content": "<USER_REQUEST>\nRead hello.txt\nand tell me.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: …\n</ADDITIONAL_METADATA>"}));
+        assert_eq!((user[0].kind == Kind::User, user[0].text.as_str(), user[0].at.as_deref()), (true, "Read hello.txt\nand tell me.", Some("2026-12-01T08:20:03Z")));
+
+        // 呼び出しには ID が無く、結果は呼び出しの次の行から順に入る
+        let calls = entries_of(&json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "C:\\p\\hello.txt"}}, {"name": "run_command", "args": {"CommandLine": "echo hi", "Cwd": "C:\\p"}}]}));
+        let got: Vec<_> = calls.iter().map(|e| (e.kind == Kind::Tool, e.tool.as_deref(), e.text.as_str(), e.id.as_deref())).collect();
+        assert_eq!(got, vec![(true, Some("read_file"), "C:\\p\\hello.txt", Some("agy-2")), (true, Some("run_command"), "echo hi", Some("agy-3"))]);
+        // 1.5.0 までは引数の値を JSON の文字列にして入れていた
+        let old = entries_of(&json!({"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"echo hello > note.txt\""}}]}));
+        assert_eq!(old[0].text, "echo hello > note.txt");
+
+        let read = entries_of(&json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+            "content": "Created At: 2026-12-01T17:20:20+09:00\nCompleted At: 2026-12-01T17:20:20+09:00\nShowing lines 1-2 of 2\n1: hello from probe"}));
+        assert_eq!((read[0].kind == Kind::Result, read[0].text.as_str(), read[0].id.as_deref(), read[0].error), (true, "Showing lines 1-2 of 2\n1: hello from probe", Some("agy-2"), false));
+        let denied = entries_of(&json!({"step_index": 4, "type": "GENERIC", "status": "ERROR", "error": "permission check failed", "content": "Created At: x\nCompleted At: y\n"}));
+        assert_eq!((denied[0].text.as_str(), denied[0].error), ("permission check failed", true));
+
+        assert_eq!(kinds(json!({"step_index": 3, "type": "PLANNER_RESPONSE", "thinking": "…", "content": "The first line is `hello`"})), vec![(Kind::Assistant, "The first line is `hello`".into())]);
+        assert!(kinds(json!({"step_index": 5, "type": "PLANNER_RESPONSE", "thinking": "…"})).is_empty());
     }
 
     #[test]

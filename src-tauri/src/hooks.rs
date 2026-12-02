@@ -1,4 +1,4 @@
-//! コーディングエージェント（Claude Code / Codex / Copilot CLI）の hooks を受け取るローカルHTTPサーバーと、
+//! コーディングエージェント（Claude Code / Codex / Copilot CLI / Antigravity CLI）の hooks を受け取るローカルHTTPサーバーと、
 //! 各エージェント用の hooks 設定ファイルの生成。
 //!
 //! 受信口は起動のたびに OS が空けたポートで開き、ランダムなトークンと一緒に
@@ -36,8 +36,8 @@ pub struct Endpoint {
 
 /// bash で受信口に POST するコマンド。
 /// hook の入力（コマンドやファイル内容を含む）は送らない。例外は入力待ちのメッセージ表示に使う notification と、
-/// 会話の記録ファイルの場所を知るための Claude Code・Codex・Copilot CLI の SessionStart（中身は ID・パス・起動の種類・モデルなど。
-/// Copilot CLI は最初の指示も入る）。
+/// 会話の記録ファイルの場所を知るための SessionStart（中身は ID・パス・起動の種類・モデルなど。
+/// Copilot CLI と Antigravity CLI は最初の指示も入る）。
 /// Tower が落ちていてもエージェントの動作は止めない（--max-time と || true）。
 fn post_bash(event: &str, with_body: bool) -> String {
     let (drain, body) = if with_body { ("", "--data-binary @-") } else { ("cat >/dev/null; ", "-d ''") };
@@ -212,6 +212,44 @@ pub fn copilot_hooks() -> Value {
     json!({ "version": 1, "hooks": hooks })
 }
 
+/// Antigravity CLI 用のプラグイン（`~/.gemini/config/plugins/tower/`）の hooks.json。
+/// hook は `cmd /c` で実行され、コマンドの中の引用符は `\"` に変えて渡されるので（1.5.1 で確認）、
+/// 引用符の要る curl は同じフォルダの tower-hook.cmd に書き、ここからは相対パスで呼ぶ（hook はプラグインのフォルダで動く）。
+/// PreToolUse は、決定（decision）を返さないとツールが拒否されるので使わない。
+/// 入力待ちを知らせる hook は無いので、入力待ちは画面から推測する（Agent::infers_status）
+pub fn antigravity_hooks() -> Value {
+    let run = |slug: &str| json!([{ "type": "command", "command": format!(".\\{AGY_SCRIPT} {slug}"), "timeout": 10 }]);
+    json!({
+        "tower": {
+            "SessionStart": run("session_start body"),
+            "PreInvocation": run("user_prompt_submit"),
+            "PostToolUse": [{ "matcher": "*", "hooks": run("pre_tool_use") }],
+            "Stop": run("stop")
+        }
+    })
+}
+
+const AGY_SCRIPT: &str = "tower-hook.cmd";
+
+/// hook の本体。Tower の外で起動した agy では何もしない。hook は標準出力に JSON を返す決まりなので、最後に {} を出す。
+/// 中身を送るのは SessionStart だけ（会話の記録ファイルの場所。最初の指示も含まれるが、Tower は使わない）
+fn antigravity_script() -> String {
+    let post = |body: &str| {
+        format!(
+            "curl.exe -s --max-time 1 -X POST -H \"Authorization: Bearer %DASH_HOOK_TOKEN%\" {body}\"http://127.0.0.1:%DASH_HOOK_PORT%/hook/%DASH_SESSION_ID%/%1\" >nul 2>&1"
+        )
+    };
+    [
+        "@echo off".to_string(),
+        "if not defined DASH_HOOK_TOKEN goto done".to_string(),
+        format!("if \"%2\"==\"body\" ({}) else ({})", post("--data-binary @- "), post("")),
+        ":done".to_string(),
+        "echo {}".to_string(),
+    ]
+    .join("\r\n")
+        + "\r\n"
+}
+
 /// 利用者の設定（~/.claude/settings.json）の `tui` が "fullscreen" か。
 /// Claude Code はフルスクリーンの起動に失敗したと数えると（~/.claude.json の fullscreenAutoDisabled）`tui` を無視して
 /// 入力欄が下に固定されない描画に戻すが、環境変数 CLAUDE_CODE_NO_FLICKER は効いたままになる
@@ -240,7 +278,7 @@ fn write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
 
-/// Codex と Copilot CLI の hooks ファイルを書き出す。
+/// Codex・Copilot CLI・Antigravity CLI の hooks ファイルを書き出す。
 /// エージェントの設定フォルダがあるとき（＝使っているとき）だけ書き、利用者の既存ファイルには触れない。
 pub fn write_agent_hooks() -> Vec<String> {
     let mut errors = Vec::new();
@@ -250,6 +288,22 @@ pub fn write_agent_hooks() -> Vec<String> {
         if let Some(content) = merge_codex_profile(existing.as_deref(), &codex_profile()) {
             if let Err(e) = write(&path, content.as_bytes()) {
                 errors.push(format!("Codex の hooks を書き込めませんでした: {e}"));
+            }
+        }
+    }
+    // ~/.gemini は Gemini CLI も使うので、Antigravity CLI のフォルダがあるときだけ書く
+    let gemini = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".gemini"));
+    if let Some(gemini) = gemini.filter(|d| d.join("antigravity-cli").is_dir()) {
+        let dir = gemini.join("config").join("plugins").join("tower");
+        let files: [(&str, Vec<u8>); 3] = [
+            ("plugin.json", serde_json::to_vec_pretty(&json!({ "name": "tower" })).unwrap_or_default()),
+            ("hooks.json", serde_json::to_vec_pretty(&antigravity_hooks()).unwrap_or_default()),
+            (AGY_SCRIPT, antigravity_script().into_bytes()),
+        ];
+        for (name, content) in files {
+            if let Err(e) = write(&dir.join(name), &content) {
+                errors.push(format!("Antigravity CLI の hooks を書き込めませんでした: {e}"));
+                break;
             }
         }
     }
@@ -441,6 +495,27 @@ mod tests {
         // hooks の中身が変わったときは hooks だけ差し替える
         let old = merged.replace("timeout = 10", "timeout = 9");
         assert_eq!(merge_codex_profile(Some(&old), &block).unwrap(), merged);
+    }
+
+    #[test]
+    fn antigravity_hooks_shape() {
+        let h = antigravity_hooks();
+        let commands: Vec<String> = ["SessionStart", "PreInvocation", "Stop"]
+            .iter()
+            .map(|e| h["tower"][e][0]["command"].as_str().unwrap().to_string())
+            .chain([h["tower"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string()])
+            .collect();
+        assert_eq!(commands, [".\\tower-hook.cmd session_start body", ".\\tower-hook.cmd user_prompt_submit", ".\\tower-hook.cmd stop", ".\\tower-hook.cmd pre_tool_use"]);
+        // 引用符を入れると壊れる（cmd /c に \" で渡される）
+        assert!(commands.iter().all(|c| !c.contains('"')));
+        assert_eq!(h["tower"]["PostToolUse"][0]["matcher"], "*");
+        // 決定を返さないとツールが拒否されるので、PreToolUse は置かない
+        assert!(h["tower"].get("PreToolUse").is_none());
+
+        let s = antigravity_script();
+        assert!(s.contains("\r\n") && !s.replace("\r\n", "").contains('\n'), "cmd のファイルは CRLF");
+        assert!(s.contains("if not defined DASH_HOOK_TOKEN goto done"));
+        assert!(s.trim_end().ends_with("echo {}"));
     }
 
     #[test]

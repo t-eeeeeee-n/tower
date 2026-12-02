@@ -58,7 +58,7 @@ interface Turn {
 
 const newTurn = (start: string | null): Turn => ({ labeled: false, start, end: start, files: new Map() });
 
-const AGENT_NAME: Record<string, string> = { claude: "Claude Code", codex: "Codex", copilot: "Copilot CLI" };
+const AGENT_NAME: Record<string, string> = { claude: "Claude Code", codex: "Codex", copilot: "Copilot CLI", antigravity: "Antigravity" };
 
 function fmtDuration(ms: number) {
   const sec = Math.max(0, Math.floor(ms / 1000));
@@ -99,6 +99,17 @@ const STEP_KIND: Record<string, string> = {
   bash: "実行",
   web_fetch: "Web",
   task: "調査",
+  // Antigravity CLI
+  read_file: "読む",
+  view_file: "読む",
+  edit_file: "変更",
+  write_file: "作成",
+  run_command: "実行",
+  grep_search: "探す",
+  find_by_name: "探す",
+  list_dir: "探す",
+  search_web: "Web検索",
+  read_url_content: "Web",
 };
 const stepKind = (tool: string | null) => STEP_KIND[tool ?? ""] ?? (tool ?? "").replace(/^mcp__[^_]+__/, "");
 
@@ -188,7 +199,7 @@ const MODES: [string, string][] = [
 ];
 
 // 会話の記録の場所を SessionStart の hook で受け取れるエージェント
-export const TRANSCRIPT_AGENTS = ["claude", "codex", "copilot"];
+export const TRANSCRIPT_AGENTS = ["claude", "codex", "copilot", "antigravity"];
 const POLL_MS = 1500;
 const ESCAPE_TWICE_MS = 800;
 

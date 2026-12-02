@@ -92,7 +92,7 @@ const AGENT_LABEL: Record<Agent, string> = {
 const AGENT_HINT: Partial<Record<Agent, string>> = {
   codex: "初回だけ、Codex の画面に出る「Hooks need review」で「Trust all and continue」を選んでください。",
   copilot: "状態の表示には Copilot CLI 1.0 以降が必要です（npm i -g @github/copilot で更新）。",
-  antigravity: "hooks を使えないため、状態は画面の様子から推測します（入力待ちの判定は目安です）。",
+  antigravity: "入力待ちは画面の様子から推測します（判定は目安です）。会話の表示は Antigravity CLI 1.5.1 で確かめています。",
 };
 
 const STATUS_LABEL: Record<Status, string> = {
@@ -129,7 +129,7 @@ async function sendPrompt(id: string | null, text: string) {
   const agent = sessions.get(id)?.agent;
   // 起動したばかりで入力欄がまだ無いうちに書くと、シェルや起動中のエージェントに読まれて消える。
   // 状態は画面が止まっただけで指示待ちになるので、入力欄が出るまで待つ
-  if (agent === "codex" || agent === "claude" || agent === "copilot") {
+  if (agent && agent !== "shell") {
     await waitForInput(id, agent);
     await refuseDraft(id);
   }
@@ -142,11 +142,11 @@ async function sendPrompt(id: string | null, text: string) {
   }
   await invoke("write_session", { id, data: `\x1b[200~${body}\x1b[201~` });
   // 貼り付けと同じ書き込みに Enter を続けると、貼り付けの一部として扱われることがある
-  await sleep(agent === "codex" || agent === "copilot" ? CODEX_PASTE_MS : 80);
+  await sleep(agent === "claude" ? 80 : CODEX_PASTE_MS);
   await invoke("write_session", { id, data: "\r" });
   // 貼り付けのすぐ後の Enter は、間を空けても改行として入れられたり、読まれずに消えたりすることがある
   // （Codex で、また起動したばかりの Claude Code で見た。起動直後は数秒続けて読まれないこともある）。入力欄に残っていたら押し直す
-  if (agent === "codex" || agent === "claude" || agent === "copilot") {
+  if (agent && agent !== "shell") {
     for (let i = 0; i < SUBMIT_RETRIES; i++) {
       await sleep(SUBMIT_CHECK_MS);
       if (sessions.get(id)?.status !== "idle" || !stillTyped(await screenText(id), agent, body)) break;
@@ -170,14 +170,15 @@ async function waitForInput(id: string, agent: string) {
   throw new Error("入力欄が出ていないので送れませんでした。ターミナルの表示で確かめてください");
 }
 
-// Codex の入力欄は「›」で始まる最後の行、Claude Code と Copilot CLI の入力欄は区切りの線のすぐ下の「❯」の行。
+// Codex の入力欄は「›」で始まる最後の行、Claude Code と Copilot CLI の入力欄は区切りの線のすぐ下の「❯」の行、
+// Antigravity CLI は同じ位置の「>」の行。
 // 確認の選択肢（「› 1. Yes, continue」）も同じ印で始まるので除く
 function inputLine(lines: string[], agent: string) {
   const rule = (t?: string) => /^\s*[─━]{3,}\s*$/.test(t ?? "");
   const choice = (l: string) => /^\s*[›❯]\s*\d+\./.test(l);
   return agent === "codex"
     ? lines.filter((l) => l.trim().startsWith("›") && !choice(l)).pop()
-    : lines.filter((l, i) => /^\s*❯/.test(l) && !choice(l) && rule(lines[i - 1])).pop();
+    : lines.filter((l, i) => (agent === "antigravity" ? /^\s*>/ : /^\s*❯/).test(l) && !choice(l) && rule(lines[i - 1])).pop();
 }
 
 // エージェントの入力欄に、送ったはずの文がまだ残っているか。
@@ -194,13 +195,13 @@ function stillTyped(lines: string[], agent: string, body: string) {
 // 1 行目だけを見る
 async function draftIn(id: string): Promise<string> {
   const agent = sessions.get(id)?.agent;
-  if (agent !== "claude" && agent !== "codex" && agent !== "copilot") return "";
+  if (!agent || agent === "shell") return "";
   const spans = await invoke<Span[][]>("session_tail", { id, lines: 45 }).catch(() => [] as Span[][]);
   const texts = spans.map((l) => l.map((x) => x.t).join("").trimEnd());
   const line = inputLine(texts, agent);
   if (!line) return "";
   const typed = typedText(spans[texts.lastIndexOf(line)], "");
-  return typed.replace(/^\s*[❯›]\s?/, "").trim();
+  return typed.replace(/^\s*[❯›>]\s?/, "").trim();
 }
 
 // 書きかけの文があると、送る文やコマンドがその後ろにつながって送られてしまうので、送らずに知らせる
