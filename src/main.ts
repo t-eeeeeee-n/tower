@@ -1093,111 +1093,6 @@ async function createSession(name: string, cwd: string, agent: Agent, resume = f
   return info.id;
 }
 
-// ---------- エージェントの切り替え ----------
-// 同じ bash の中で、動いているエージェントを終わらせて別のエージェント（または bash だけ）を起動する。会話は引き継がない
-
-const agentMenu = el("div", "f-menu");
-agentMenu.setAttribute("role", "menu");
-agentMenu.hidden = true;
-document.body.append(agentMenu);
-
-function closeAgentMenu() {
-  agentMenu.hidden = true;
-  $("head-agent").setAttribute("aria-expanded", "false");
-}
-
-function openAgentMenu(id: string, anchor: HTMLElement) {
-  const s = sessions.get(id);
-  if (!s || s.status === "exited") return;
-  agentMenu.replaceChildren(
-    ...AGENT_ORDER.filter((a) => a !== s.agent).map((a) => {
-      const ok = installedAgents.has(a);
-      const b = el("button", "f-menu-item");
-      b.type = "button";
-      b.setAttribute("role", "menuitem");
-      b.dataset.agent = a;
-      b.append(el("span", "", `${PICKER_LABEL[a]} に切り替え`));
-      if (!ok) {
-        b.setAttribute("aria-disabled", "true");
-        b.append(el("span", "f-menu-hint", "未インストール"));
-      }
-      b.onclick = () => {
-        if (!ok) return;
-        closeAgentMenu();
-        switchAgent(id, a);
-      };
-      return b;
-    }),
-  );
-  agentMenu.hidden = false;
-  anchor.setAttribute("aria-expanded", "true");
-  const r = anchor.getBoundingClientRect();
-  agentMenu.style.left = `${Math.max(6, Math.min(r.left, innerWidth - agentMenu.offsetWidth - 6))}px`;
-  agentMenu.style.top = `${r.bottom + 4}px`;
-  agentMenu.querySelector<HTMLElement>('.f-menu-item:not([aria-disabled="true"])')?.focus({ preventScroll: true });
-}
-
-document.addEventListener("pointerdown", (ev) => {
-  if (!agentMenu.hidden && !agentMenu.contains(ev.target as Node) && ev.target !== $("head-agent")) closeAgentMenu();
-});
-window.addEventListener("blur", closeAgentMenu);
-agentMenu.addEventListener("keydown", (ev) => {
-  const items = [...agentMenu.querySelectorAll<HTMLElement>(".f-menu-item")];
-  const at = items.indexOf(document.activeElement as HTMLElement);
-  if (ev.key === "Escape") {
-    ev.stopPropagation();
-    closeAgentMenu();
-    $("head-agent").focus();
-  } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-    ev.preventDefault();
-    items[(at + (ev.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
-  }
-});
-$("head-agent").onclick = () => {
-  if (!agentMenu.hidden) return closeAgentMenu();
-  if (activeId) openAgentMenu(activeId, $("head-agent"));
-};
-
-async function switchAgent(id: string, agent: Agent) {
-  const s = sessions.get(id);
-  if (!s) return;
-  const from = s.status === "shell" ? "bash で動いているコマンド" : `${AGENT_LABEL[s.agent]}（子プロセスを含む）`;
-  const ok = await confirmDialog(
-    "エージェントの切り替え",
-    `${from}を終了して、${PICKER_LABEL[agent]} に切り替えますか？\n今の会話は引き継ぎません。`,
-    "切り替える",
-  );
-  if (!ok) return;
-  let info: SessionInfo;
-  try {
-    info = await invoke<SessionInfo>("switch_agent", { id, agent, args: settings.session().args[agent] ?? "" });
-  } catch (e) {
-    showError(e);
-    return;
-  }
-  const cur = sessions.get(id);
-  if (!cur) return;
-  Object.assign(cur, info);
-  workStart.delete(id);
-  unseen.delete(id);
-  slashCards.delete(id);
-  // 一覧のカードは会話の表示か画面の末尾かをエージェントで決めて作るので、作り直す
-  cards.get(id)?.remove();
-  cards.delete(id);
-  cardViews.get(id)?.dispose();
-  cardViews.delete(id);
-  if (id === attachedId) {
-    log.setSession(id, agent);
-    log.showPrompt(null);
-    termUntilRunning = false;
-    applyLogView();
-  }
-  rememberRecent(cur.cwd, agent);
-  saveSessions();
-  render();
-  focusInput();
-}
-
 // ---------- 前回のセッション ----------
 // アプリを閉じると全セッションが終了するので、開いていたものを覚えておき次回の起動時に再開できるようにする
 
@@ -1611,7 +1506,6 @@ function render() {
     $("head-name").textContent = active.name;
     $("head-agent").textContent = AGENT_LABEL[active.agent];
     $("head-agent").dataset.agent = active.agent;
-    ($("head-agent") as HTMLButtonElement).disabled = active.status === "exited";
     fillBranch($("head-branch"), heads.get(active.id), "full");
     applyMark($("head-mark"), $("head-mark"), active.cwd);
     $("head-cwd").textContent = active.cwd;
