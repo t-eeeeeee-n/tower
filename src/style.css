@@ -539,6 +539,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* 入力待ちの確認や選択肢。押すと選んだ番号をエージェントに送る */
 .lg-prompt { flex: none; padding: 12px var(--log-gutter) 8px; border-top: 1px solid var(--line); background: var(--panel); }
 .lg-prompt[hidden] { display: none; }
+.lg-prompt.answered { opacity: 0.5; }
 /* 誰が何を求めているか（「Claude Code からの質問」と見出し）。入力待ちの色はここだけに使う */
 .lg-prompt-kicker { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; color: var(--st-waiting); font-size: 11.5px; font-weight: 600; }
 .lg-prompt-title { color: var(--muted); font-weight: 400; }

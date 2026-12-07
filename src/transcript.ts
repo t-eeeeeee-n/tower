@@ -1313,13 +1313,11 @@ export function createTranscriptView(o: TranscriptViewOptions) {
   async function submit() {
     const typed = input.value.trim();
     // 質問に自分で書いて答える。エージェントの欄は 1 行なので、改行は空白にする
-    if (freeKey && !promptBox.hidden && typed && !agent && !shell) {
+    if (freeKey && promptOpen() && typed && !agent && !shell) {
       const key = freeKey;
-      promptBox.hidden = true;
-      freeKey = null;
+      leavePrompt();
       input.value = "";
       fitInput();
-      applyStatus();
       o.answerText(key, typed.replace(/\s*\n\s*/g, " "));
       return;
     }
@@ -1856,7 +1854,23 @@ export function createTranscriptView(o: TranscriptViewOptions) {
     b.append(el("kbd", "lg-opt-key", opt.key), text);
     return b;
   }
+  const promptOpen = () => !promptBox.hidden && !promptBox.classList.contains("answered");
+  // 質問が続くとき（質問の並びが出ているとき）は、次の質問が出るまで欄を消さずに薄くしておく。
+  // 消すと欄の高さが一度なくなり、次の質問で戻るので、質問のたびに会話の表示が上下して読み込み直したように見える
+  function leavePrompt() {
+    freeKey = null;
+    if (promptBox.querySelector(".lg-prompt-tab")) {
+      promptBox.classList.add("answered");
+      promptBox.inert = true;
+    } else {
+      promptBox.hidden = true;
+    }
+    applyStatus();
+  }
   function showPrompt(p: PromptChoice | null) {
+    const answered = promptBox.classList.contains("answered");
+    promptBox.classList.remove("answered");
+    promptBox.inert = false;
     if (!p) {
       promptBox.hidden = true;
       delete promptBox.dataset.sig;
@@ -1867,7 +1881,7 @@ export function createTranscriptView(o: TranscriptViewOptions) {
       return;
     }
     const sig = JSON.stringify(p);
-    if (!promptBox.hidden && promptBox.dataset.sig === sig) return;
+    if (!answered && !promptBox.hidden && promptBox.dataset.sig === sig) return;
     promptBox.dataset.sig = sig;
     promptBox.hidden = false;
     const free = p.options.find((x) => FREE_OPTION.test(x.label));
@@ -1877,9 +1891,7 @@ export function createTranscriptView(o: TranscriptViewOptions) {
     previewing = !!p.preview;
     // 図の付いた質問では番号のキーが効かない（Claude Code 2.1.328 で確認）。選ばれている選択肢から ↑↓ で動かして Enter を押す
     const answer = (key: string) => {
-      promptBox.hidden = true;
-      freeKey = null;
-      applyStatus();
+      leavePrompt();
       if (!previewing) return o.answer(key);
       const step = shown.findIndex((x) => x.key === key) - panelPick;
       o.answer(`${(step > 0 ? "\x1b[B" : "\x1b[A").repeat(Math.abs(step))}\r`);
@@ -2073,7 +2085,7 @@ export function createTranscriptView(o: TranscriptViewOptions) {
   // 巻き戻しや確認の欄が出ているときは、入力欄が空なら ↑↓ で選び Enter で決める（ターミナルと同じ）
   let panelPick = 0;
   function panelChoices() {
-    const box = !rewindBox.hidden ? rewindBox : !promptBox.hidden ? promptBox : null;
+    const box = !rewindBox.hidden ? rewindBox : promptOpen() ? promptBox : null;
     return box ? [...box.querySelectorAll<HTMLButtonElement>(".lg-prompt-opt")] : [];
   }
   function markPick() {
@@ -2332,7 +2344,7 @@ export function createTranscriptView(o: TranscriptViewOptions) {
   function choiceKey(key: string) {
     const choices = input.value ? [] : panelChoices();
     if (!choices.length) return false;
-    if ((key === "ArrowUp" || key === "ArrowDown") && previewing && !promptBox.hidden && rewindBox.hidden) {
+    if ((key === "ArrowUp" || key === "ArrowDown") && previewing && promptOpen() && rewindBox.hidden) {
       // エージェントの側の選択と合わせるので、端で折り返さない
       pickOnAgent(Math.min(choices.length - 1, Math.max(0, panelPick + (key === "ArrowDown" ? 1 : -1))));
     } else if (key === "ArrowUp" || key === "ArrowDown") {
@@ -2340,7 +2352,7 @@ export function createTranscriptView(o: TranscriptViewOptions) {
       markPick();
     } else if (key === "Enter") {
       choices[panelPick]?.click();
-    } else if ((key === "ArrowLeft" || key === "ArrowRight") && !promptBox.hidden && promptBox.querySelector(".lg-prompt-tab")) {
+    } else if ((key === "ArrowLeft" || key === "ArrowRight") && promptOpen() && promptBox.querySelector(".lg-prompt-tab")) {
       moveTab(key === "ArrowRight" ? 1 : -1);
     } else {
       return false;

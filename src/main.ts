@@ -259,7 +259,11 @@ const log = createTranscriptPanel({
     rewindIn(attachedId);
   },
   findFiles: (query) => (attachedId ? invoke<string[]>("find_files", { id: attachedId, query }) : Promise.resolve([])),
-  sendKeys: (data) => attachedId && writeKeys(attachedId, data),
+  sendKeys: (data) => {
+    if (!attachedId) return;
+    writeKeys(attachedId, data);
+    promptSoon();
+  },
   copy: copyText,
   attach: () => attachedId && attachFiles(attachedId),
   showDiff: (path, diff) => files.showPatch(path, diff),
@@ -270,10 +274,10 @@ const log = createTranscriptPanel({
   modelCancel: () => (attachedId ? closeModelPicker(attachedId) : Promise.resolve()),
   answer: (key) => {
     if (!attachedId) return;
-    // 答えが画面に出るまでの間に、同じ選択肢を出し直さない
-    promptQuietUntil = Date.now() + PROMPT_QUIET_MS;
+    promptSkip = { key: promptShownKey, until: Date.now() + PROMPT_QUIET_MS };
     answeredAt = Date.now();
     writeKeys(attachedId, key);
+    promptSoon();
   },
   onBackground: (count) => {
     if (headBackground === count) return;
@@ -282,9 +286,9 @@ const log = createTranscriptPanel({
   },
   answerText: (key, text) => {
     if (!attachedId) return;
-    promptQuietUntil = Date.now() + PROMPT_QUIET_MS;
+    promptSkip = { key: promptShownKey, until: Date.now() + PROMPT_QUIET_MS };
     answeredAt = Date.now();
-    answerWithText(attachedId, key, text).catch(showError);
+    answerWithText(attachedId, key, text).then(promptSoon, showError);
   },
   answerInTerminal: () => {
     termUntilRunning = true;
@@ -710,28 +714,56 @@ function promptArea(lines: Span[][]) {
 // 入力待ちの間、画面から確認や選択肢を読み取って会話の表示にボタンで出す。
 // 画面は hook の知らせより遅れて描かれることがあるので、少しの間読み直し、それでも読み取れなければターミナルに切り替える
 let promptTimer = 0;
-let promptQuietUntil = 0;
+let promptFastTimer = 0;
+let promptCheck: (() => void) | null = null;
 const PROMPT_TRIES = 3;
 // 答えると選択肢は消えるが、入力待ちが解けるまで少しかかる。その間に選択肢が無いからとターミナルへ切り替えない
 let answeredAt = 0;
 const ANSWER_GRACE_MS = 10_000;
+// 答えてから画面が描き変わるまでは、答えた質問がまだ画面に残っている。その間は同じ質問を出し直さない
+// （時間で止めると、質問が続くときに次の質問が出るのも遅れる）
 const PROMPT_QUIET_MS = 2000;
+let promptShownKey = "";
+let promptSkip = { key: "", until: 0 };
+// 選択肢の強調や図は ↑↓ で変わるので、同じ質問かどうかは問いと選択肢で見る
+const promptKey = (p: PromptChoice) => JSON.stringify([p.question, p.title, p.tabs, p.options.map((o) => o.label)]);
+const answeredPrompt = (p: PromptChoice, skip: { key: string; until: number }) => Date.now() < skip.until && promptKey(p) === skip.key;
+const PROMPT_FAST_MS = 150;
+const PROMPT_FAST_TIMES = 20;
+// 答えたあとと質問を切り替えたあとは、次の質問をすぐ出せるよう、しばらく細かく読み直す
+function promptSoon() {
+  clearInterval(promptFastTimer);
+  let n = 0;
+  promptFastTimer = window.setInterval(() => {
+    if (++n > PROMPT_FAST_TIMES || !promptCheck) clearInterval(promptFastTimer);
+    else promptCheck();
+  }, PROMPT_FAST_MS);
+}
+let promptWatchId = "";
 function watchPrompt(id: string) {
   clearInterval(promptTimer);
-  log.showPrompt(null);
+  clearInterval(promptFastTimer);
+  // 入力待ちのまま知らせの文面だけ変わったとき（質問に答えている途中など）にも呼ばれる。そこで欄を消すと一瞬消えて出直す
+  if (promptWatchId !== id) log.showPrompt(null);
+  promptWatchId = id;
   let tries = 0;
   const check = async () => {
     if (attachedId !== id || sessions.get(id)?.status !== "waiting") {
       clearInterval(promptTimer);
+      clearInterval(promptFastTimer);
+      promptCheck = null;
+      promptWatchId = "";
       log.showPrompt(null);
       return;
     }
     const lines = promptArea(await invoke<Span[][]>("session_tail", { id, lines: 160 }).catch(() => [] as Span[][]));
-    if (attachedId !== id || sessions.get(id)?.status !== "waiting" || Date.now() < promptQuietUntil || termUntilRunning) return;
+    if (attachedId !== id || sessions.get(id)?.status !== "waiting" || termUntilRunning) return;
     const p = parsePrompt(lines.map((l) => l.map((x) => x.t).join("")));
     if (p) p.tabs = parseTabs(lines);
+    if (p && answeredPrompt(p, promptSkip)) return;
     if (p) {
       termUntilRunning = false;
+      promptShownKey = promptKey(p);
       log.showPrompt(p);
     } else if (Date.now() - answeredAt > ANSWER_GRACE_MS && ++tries >= PROMPT_TRIES && !termUntilRunning) {
       termUntilRunning = true;
@@ -739,6 +771,7 @@ function watchPrompt(id: string) {
     }
     applyLogView();
   };
+  promptCheck = check;
   check();
   promptTimer = window.setInterval(check, 1000);
 }
@@ -746,7 +779,8 @@ function watchPrompt(id: string) {
 // 一覧のカードも、入力待ちの間は会話の表示のまま選択肢をボタンで出す（会話の表示の watchPrompt と同じ）。
 // カードは画面を定期的に取り込んでいるので、取り込むたびに読み直す。読み取れないまま続いたら画面の表示にする
 interface CardPrompt {
-  quietUntil: number;
+  shownKey: string;
+  skip: { key: string; until: number };
   answeredAt: number;
   missSince: number;
   term: boolean;
@@ -756,15 +790,16 @@ const PROMPT_MISS_MS = 3000;
 
 function cardPromptShown(id: string, conv: TranscriptView, lines: Span[][]): boolean {
   let st = cardPrompts.get(id);
-  if (!st) cardPrompts.set(id, (st = { quietUntil: 0, answeredAt: 0, missSince: 0, term: false }));
+  if (!st) cardPrompts.set(id, (st = { shownKey: "", skip: { key: "", until: 0 }, answeredAt: 0, missSince: 0, term: false }));
   if (st.term) return false;
   const now = Date.now();
-  if (now < st.quietUntil) return true;
   const recent = promptArea(lines);
   const p = parsePrompt(recent.map((l) => l.map((x) => x.t).join("")));
+  if (p) p.tabs = parseTabs(recent);
+  if (p && answeredPrompt(p, st.skip)) return true;
   if (p) {
-    p.tabs = parseTabs(recent);
     st.missSince = 0;
+    st.shownKey = promptKey(p);
     conv.showPrompt(p);
     return true;
   }
@@ -1794,7 +1829,7 @@ function makeCardConversation(id: string) {
     answer: (key) => {
       const st = cardPrompts.get(id);
       if (st) {
-        st.quietUntil = Date.now() + PROMPT_QUIET_MS;
+        st.skip = { key: st.shownKey, until: Date.now() + PROMPT_QUIET_MS };
         st.answeredAt = Date.now();
       }
       writeKeys(id, key);
@@ -1802,7 +1837,7 @@ function makeCardConversation(id: string) {
     answerText: (key, text) => {
       const st = cardPrompts.get(id);
       if (st) {
-        st.quietUntil = Date.now() + PROMPT_QUIET_MS;
+        st.skip = { key: st.shownKey, until: Date.now() + PROMPT_QUIET_MS };
         st.answeredAt = Date.now();
       }
       answerWithText(id, key, text).catch(showError);
