@@ -11,7 +11,7 @@ import "./style.css";
 import { createFilesPanel } from "./files";
 import { handleLinks, linkify, openLink, terminalLinks } from "./links";
 import { createWelcomeScene, planeEffect } from "./mascot";
-import { createTranscriptPanel, createTranscriptView, TRANSCRIPT_AGENTS, type PromptChoice, type TranscriptView } from "./transcript";
+import { createTranscriptPanel, createTranscriptView, TRANSCRIPT_AGENTS, WIDE_CHAR, type PromptChoice, type TranscriptView } from "./transcript";
 import type { SlashCommand } from "./slash";
 import { createTemplates } from "./templates";
 import { createSettings } from "./settings";
@@ -611,24 +611,39 @@ function parseChoices(lines: string[]): PromptChoice | null {
   if (clean.some((l, i) => i > last && /^\s*❯/.test(l) && rule(clean[i - 1]))) return null;
   const options: PromptChoice["options"] = [];
   let first = last;
+  const indented = (l: string) => /^\s{4,}\S/.test(l) && !option.test(l);
+  // 長い文は端末の幅で折り返される。語は丸ごと次の行に送られ、全角の文字の並びと 1 行に収まらない長い語（パスなど）だけが途中で切られる。
+  // そう切れたところには空白を入れない。端末の幅は、幅いっぱいに引かれる線の長さで知る
+  const cells = (t: string) => [...t].reduce((n, c) => n + (WIDE_CHAR.test(c) ? 2 : 1), 0);
+  const cols = Math.max(...clean.map(cells));
+  const join = (prev: string, cont: string) =>
+    cells(prev.split(/\s/).pop()!) + cells(cont.split(/\s/)[0]) > cols - 8 || (WIDE_CHAR.test(prev.slice(-1)) && WIDE_CHAR.test(cont[0])) ? "" : " ";
   // 選択肢の下に字下げして続く行は、その選択肢の説明（Claude Code の AskUserQuestion）
   const describe = (from: number) => {
-    const out: string[] = [];
-    for (let i = from; i < clean.length && /^\s{4,}\S/.test(clean[i]) && !option.test(clean[i]); i++) out.push(clean[i].trim());
-    return out.join(" ");
+    let out = "";
+    for (let i = from; i < clean.length && indented(clean[i]); i++) out += (out ? join(clean[i - 1], clean[i].trim()) : "") + clean[i].trim();
+    return out;
   };
+  // 長い選択肢（許可の確認の「Yes, and always allow access to <長いパス> from this project」など）は、説明と同じ字下げで続く。
+  // 前の行に次の語が入りきらないなら折り返しの続き。許可の確認は左右に余白があり、線の長さより 1〜2 桁手前で折り返される。
+  // 説明の語（全角の文字の並び）は長いので、そのまま足すと短い選択肢の下の説明も続きに見える。語の長さは 20 桁までで見る
+  const wraps = (prev: string, next: string) =>
+    cols >= 40 && indented(next) && cells(prev) + 1 + Math.min(20, cells(next.trim().split(/\s/)[0])) > cols - 2;
   // AskUserQuestion で勧める選択肢には、ラベルの後ろか次の行に「(Recommended)」が付く
   const RECOMMENDED = /\s*\(Recommended\)\s*/i;
   let picked: string | undefined;
   for (let i = last; i >= 0; i--) {
     const m = option.exec(clean[i]);
     if (m) {
-      const label = m[2].replace(RECOMMENDED, " ").trim();
-      const said = describe(i + 1);
+      let text = m[2];
+      let next = i + 1;
+      for (; next < clean.length && wraps(clean[next - 1], clean[next]); next++) text += join(clean[next - 1], clean[next].trim()) + clean[next].trim();
+      const label = text.replace(RECOMMENDED, " ").trim();
+      const said = describe(next);
       const description = said.replace(RECOMMENDED, " ").trim();
       const opt: PromptChoice["options"][number] = { key: m[1], label };
       if (description) opt.description = description;
-      if (RECOMMENDED.test(m[2]) || RECOMMENDED.test(said)) opt.recommended = true;
+      if (RECOMMENDED.test(text) || RECOMMENDED.test(said)) opt.recommended = true;
       options.unshift(opt);
       if (/^\s*❯/.test(clean[i])) picked = m[1];
       first = i;

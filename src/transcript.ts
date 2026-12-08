@@ -200,6 +200,10 @@ const MODES: [string, string][] = [
 
 // 会話の記録の場所を SessionStart の hook で受け取れるエージェント
 export const TRANSCRIPT_AGENTS = ["claude", "codex", "copilot", "antigravity"];
+
+// ターミナルで 2 桁を占める文字
+export const WIDE_CHAR = /[ᄀ-ᅟ⺀-〾ぁ-㏿㐀-䶿一-鿿ꀀ-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/;
+
 const POLL_MS = 1500;
 const ESCAPE_TWICE_MS = 800;
 
@@ -1828,7 +1832,6 @@ export function createTranscriptView(o: TranscriptViewOptions) {
   const CHAT_OPTION = /^Chat about this$/i;
   // 図は罫線で桁をそろえて描かれていて、ターミナルでは全角の文字がちょうど 2 桁を占める。
   // 画面のフォントでは全角の幅が 2 桁にならず罫線がずれるので、全角の文字を 2 桁の幅の箱に入れる
-  const WIDE_CHAR = /[ᄀ-ᅟ⺀-〾ぁ-㏿㐀-䶿一-鿿ꀀ-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/;
   function previewBlock(text: string) {
     const pre = el("pre", "lg-prompt-preview");
     let run = "";
