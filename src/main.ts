@@ -638,7 +638,7 @@ function parseChoices(lines: string[]): PromptChoice | null {
     }
   }
   if (options.length < 2 || options.some((o, i) => o.key !== String(i + 1))) return null;
-  const top = (t: string) => /^[─━\-=_]{3,}$/.test(t) || TABS_LINE.test(t);
+  const top = (t: string) => /^[─━\-=_]{3,}$/.test(t) || isTabsLine(t);
   // Claude Code の許可の確認は、線の下に「Bash command」・説明・コマンド・問いを空行で区切って並べる。
   // 問いだけでは何を許すのか分からないので、近くに線があれば線の下からを出す。最後の段落が問い
   let ruleAt = -1;
@@ -658,11 +658,12 @@ function parseChoices(lines: string[]): PromptChoice | null {
     }
     const filled = paras.filter((p) => p.length);
     const asked = filled.pop() ?? [];
-    // 質問が 1 つのときも、問いの上に「☐ 見出し」の行が出る（AskUserQuestion の header）
-    const mark = /^[☐☒✔]\s/;
+    // 質問が 1 つのときも、問いの上に「☐ 見出し」の行が出る（AskUserQuestion の header）。
+    // Claude Code 2.1.339 からは「Ask · 見出し」の行になった
+    const head = (l = "") => (/^[☐☒✔]\s/.test(l) ? l.slice(1).trim() : /^Ask · /.test(l) ? l.slice(6).trim() : undefined);
     let title: string | undefined;
-    if (mark.test(asked[0] ?? "") && asked.length > 1) title = asked.shift()!.slice(1).trim();
-    else if (filled.length && mark.test(filled[filled.length - 1][0] ?? "")) title = filled.pop()![0].slice(1).trim();
+    if (head(asked[0]) && asked.length > 1) title = head(asked.shift());
+    else if (filled.length && head(filled[filled.length - 1][0])) title = head(filled.pop()![0]);
     const question = asked.join("\n");
     let detail = filled.flat();
     if (detail.length > PROMPT_DETAIL_LINES) detail = [...detail.slice(0, PROMPT_DETAIL_LINES), "…"];
@@ -680,11 +681,15 @@ function parseChoices(lines: string[]): PromptChoice | null {
   return { question: question.join("\n"), options, picked };
 }
 
-// Claude Code で質問が複数あるときに上に出る「←  ☐ Color  ☐ Size  ✔ Submit  →」の行。今の質問は背景に色が付く
+// Claude Code で質問が複数あるときに上に出る「←  ☐ Color  ☐ Size  ✔ Submit  →」の行。今の質問は背景に色が付く。
+// Claude Code 2.1.339 からは「Ask  Color ✔   Size   Submit」の形で、答えた質問の後ろに ✔ が付き、今の質問は反転して描かれる
 const TABS_LINE = /^←\s.*[☐☒✔].*\s→$/;
+const ASK_TABS_LINE = /^Ask\s{2,}\S.*\s{2,}Submit$/;
+const isTabsLine = (t: string) => TABS_LINE.test(t) || ASK_TABS_LINE.test(t);
 function parseTabs(spans: Span[][]): PromptChoice["tabs"] {
   for (let i = spans.length - 1; i >= 0; i--) {
     const text = spans[i].map((s) => s.t).join("");
+    if (ASK_TABS_LINE.test(text.trim())) return parseAskTabs(spans[i]);
     if (!TABS_LINE.test(text.trim())) continue;
     let pos = 0;
     let hit = -1;
@@ -700,6 +705,18 @@ function parseTabs(spans: Span[][]): PromptChoice["tabs"] {
     return tabs.length > 1 && tabs.some((t) => t.current) ? tabs : undefined;
   }
   return undefined;
+}
+
+// 見出しの間は 2 桁以上空く。印は前の形に合わせる（答えた質問は ☒、まだのものは ☐、最後の Submit は ✔）
+function parseAskTabs(line: Span[]): PromptChoice["tabs"] {
+  const inverse = line.find((s) => s.f & INVERSE_FLAG && s.t.trim())?.t.trim();
+  const words = line.map((s) => s.t).join("").trim().split(/\s{2,}/).slice(1);
+  const tabs = words.map((w, i) => {
+    const label = w.replace(/\s*✔$/, "");
+    const mark = i === words.length - 1 ? "✔" : w.endsWith("✔") ? "☒" : "☐";
+    return { mark, label, current: w === inverse || label === inverse };
+  });
+  return tabs.length > 1 && tabs.filter((t) => t.current).length === 1 ? tabs : undefined;
 }
 
 // 確認や選択肢を探す範囲。会話が短いうちは、Claude Code は画面の上から描いて下を空けたままにするので、

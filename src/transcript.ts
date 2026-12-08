@@ -1823,7 +1823,8 @@ export function createTranscriptView(o: TranscriptViewOptions) {
 
   // AskUserQuestion の終わりの 2 つは、自分で書いて答える欄と、答えずに質問について話す操作（Claude Code の文言で見分ける）。
   // 書いて答えるのは会話の入力欄からにする
-  const FREE_OPTION = /^Type something\.?$/i;
+  // Claude Code 2.1.339 からは「Type something else」で、「Chat about this」は無くなった
+  const FREE_OPTION = /^Type something(?: else)?\.?$/i;
   const CHAT_OPTION = /^Chat about this$/i;
   // 図は罫線で桁をそろえて描かれていて、ターミナルでは全角の文字がちょうど 2 桁を占める。
   // 画面のフォントでは全角の幅が 2 桁にならず罫線がずれるので、全角の文字を 2 桁の幅の箱に入れる
