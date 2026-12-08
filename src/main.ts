@@ -867,11 +867,12 @@ const cardViews = new Map<string, TranscriptView>();
 const slashCards = new Set<string>();
 
 // 許可の確認や選択肢はターミナルにしか出ないので、入力待ちになったら作業が再開するまでターミナルに戻す
-let preferLog = false;
+// 初めて使うとき（最後に使った表示が残っていないとき）は会話の表示で開く
+let preferLog = true;
 try {
-  preferLog = storage.getItem("logOpen") === "1";
+  preferLog = storage.getItem("logOpen") !== "0";
 } catch {
-  /* 読めなければターミナル */
+  /* 読めなければ会話の表示 */
 }
 let termUntilRunning = false;
 
