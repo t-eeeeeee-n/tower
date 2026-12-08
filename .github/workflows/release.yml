@@ -52,7 +52,17 @@ jobs:
           releaseName: Tower ${{ github.ref_name }}
           releaseBody: |
             Windows 用のインストーラです。`Tower_*_x64-setup.exe` を使ってください。
+            インストールできない環境では `Tower_*_x64-portable.zip` を展開して `tower.exe` を起動してください（WebView2 が要ります。Windows 10/11 には標準で入っています）。
             コード署名はしていないので、初回は Windows の SmartScreen に警告されます（「詳細情報」→「実行」で起動できます）。
           generateReleaseNotes: true
           releaseDraft: false
           prerelease: false
+      # 会社の決まりでインストーラを使えない人向け。画面は tower.exe に埋め込まれているので、これ 1 つで動く
+      - name: インストールしないで使う版（zip）を添える
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $zip = "Tower_$($env:GITHUB_REF_NAME.TrimStart('v'))_x64-portable.zip"
+          Compress-Archive -Path src-tauri/target/release/tower.exe -DestinationPath $zip
+          gh release upload $env:GITHUB_REF_NAME $zip
